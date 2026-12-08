@@ -68,8 +68,13 @@ fetch('/api/config').then(r => r.json()).then(cfg => {
 });
 
 const list = document.getElementById('estimateList');
-let HCP_ENABLED = false;
-fetch('/api/config').then(r => r.json()).then(cfg => { HCP_ENABLED = !!cfg.hcp_enabled; }).finally(loadEstimates);
+// Where estimates are pushed: the team app when it is connected, otherwise Housecall Pro.
+let DEST = { key: 'hcp', enabled: false, name: 'HCP', long: 'Housecall Pro', hint: 'Set HCP_API_KEY on the server to enable' };
+const isSynced = (e) => !!(DEST.key === 'crm' ? e.crm_synced : e.hcp_synced);
+fetch('/api/config').then(r => r.json()).then(cfg => {
+  if (cfg.crm_enabled) DEST = { key: 'crm', enabled: true, name: 'app', long: 'the team app', hint: '' };
+  else DEST.enabled = !!cfg.hcp_enabled;
+}).finally(loadEstimates);
 
 function loadEstimates() {
   list.innerHTML = '<div class="placeholder">Loading…</div>';
@@ -98,13 +103,13 @@ function buildGroupRow(members) {
   row.className = 'estimate-row';
   const groupId = members[0].area_group_id;
   const totalSum = members.reduce((s, m) => s + (m.total || 0), 0);
-  const allSynced = members.every(m => m.hcp_synced);
+  const allSynced = members.every(m => isSynced(m));
   const miniBtn = 'font-size:0.8rem;padding:0.25rem 0.65rem;border:1px solid var(--line);border-radius:6px;background:#fff;cursor:pointer';
   const areaLines = members.map(m =>
     '<div style="display:flex;align-items:center;gap:0.5rem;padding:0.25rem 0">' +
       '<span class="er-area" data-id="' + m.id + '" style="cursor:pointer;flex:1;color:var(--brown)">' +
       '↳ ' + esc(m.scope_title || cap(m.structure_type) || 'Area') + ' · ' + (m.surface_sqft || 0) + ' sq ft · $' + (m.total || 0).toFixed(2) +
-      (m.hcp_synced ? ' · ✓' : '') + '</span>' +
+      (isSynced(m) ? ' · ✓' : '') + '</span>' +
       '<button class="b-area-edit" data-id="' + m.id + '" type="button" style="' + miniBtn + '">Edit</button>' +
       '<button class="b-area-del" data-id="' + m.id + '" type="button" style="' + miniBtn + ';color:var(--danger,#b00)">Delete</button>' +
     '</div>').join('');
@@ -115,14 +120,14 @@ function buildGroupRow(members) {
     '<div style="text-align:right"><div class="total">$' + totalSum.toFixed(2) + '</div>' +
     '<div class="badge ' + (allSynced ? 'sent' : 'draft') + '">' + (allSynced ? 'sent' : 'draft') + '</div></div>' +
     '<div class="er-actions">' +
-      '<button class="b-hcp" type="button">' + (allSynced ? '✓ Sent to HCP' : 'Push all to HCP') + '</button>' +
+      '<button class="b-hcp" type="button">' + (allSynced ? '✓ Sent to ' + DEST.name : 'Push all to ' + DEST.name) + '</button>' +
     '</div>';
   row.querySelectorAll('.er-area').forEach(a => a.addEventListener('click', () => { location.href = '/estimate/' + a.dataset.id; }));
   row.querySelectorAll('.b-area-edit').forEach(b => b.addEventListener('click', () => { location.href = '/estimate/' + b.dataset.id + '/edit'; }));
   row.querySelectorAll('.b-area-del').forEach(b => b.addEventListener('click', () => deleteEstimateArea(b.dataset.id)));
   const hcpBtn = row.querySelector('.b-hcp');
   if (allSynced) { hcpBtn.disabled = true; }
-  else if (!HCP_ENABLED) { hcpBtn.disabled = true; hcpBtn.title = 'Set HCP_API_KEY on the server to enable'; }
+  else if (!DEST.enabled) { hcpBtn.disabled = true; hcpBtn.title = DEST.hint; }
   else hcpBtn.addEventListener('click', () => pushGroupToHcp(groupId, hcpBtn, row, members.length));
   return row;
 }
@@ -135,16 +140,18 @@ function deleteEstimateArea(id) {
     .catch(err => alert('Delete failed: ' + err.message));
 }
 function pushGroupToHcp(groupId, btn, row, count) {
-  if (!confirm('Push all ' + count + ' areas to Housecall Pro? (one estimate with ' + count + ' options)')) return;
+  if (!confirm(DEST.key === 'crm'
+    ? 'Send all ' + count + ' areas to the team app? (one estimate for each area, in the same project)'
+    : 'Push all ' + count + ' areas to Housecall Pro? (one estimate with ' + count + ' options)')) return;
   btn.classList.add('busy'); btn.textContent = 'Pushing…';
-  fetch('/api/estimate-group/' + groupId + '/send-to-hcp', {
+  fetch('/api/estimate-group/' + groupId + '/send-to-' + DEST.key, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ employee_id: getTechId() }),
   })
     .then(async r => { const d = await r.json(); if (!r.ok) throw new Error(d.error || 'HTTP ' + r.status); return d; })
-    .then(() => { btn.classList.remove('busy'); btn.textContent = '✓ Sent to HCP'; btn.disabled = true;
+    .then(() => { btn.classList.remove('busy'); btn.textContent = '✓ Sent to ' + DEST.name; btn.disabled = true;
       const badge = row.querySelector('.badge'); if (badge) { badge.textContent = 'sent'; badge.className = 'badge sent'; } })
-    .catch(err => { btn.classList.remove('busy'); btn.textContent = 'Push all to HCP'; alert('Push failed: ' + err.message); });
+    .catch(err => { btn.classList.remove('busy'); btn.textContent = 'Push all to ' + DEST.name; alert('Push failed: ' + err.message); });
 }
 
 function buildRow(e) {
@@ -153,14 +160,14 @@ function buildRow(e) {
   const dt = new Date(e.created_at + 'Z');
   const dateStr = dt.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
   const svc = [cap(e.structure_type), (e.wood_type || '').replace(/_/g, ' ')].filter(Boolean).join(' · ');
-  const synced = !!e.hcp_synced;
+  const synced = isSynced(e);
   row.innerHTML =
     '<div class="er-main"><div class="name">' + esc(e.customer_name) + '</div>' +
     '<div class="meta">#' + e.id + ' · ' + dateStr + ' · ' + svc + ' · ' + (e.surface_sqft || 0) + ' sq ft</div></div>' +
     '<div style="text-align:right"><div class="total">$' + (e.total || 0).toFixed(2) + '</div>' +
     '<div class="badge ' + e.status + '">' + e.status + '</div></div>' +
     '<div class="er-actions">' +
-      '<button class="b-hcp" type="button">' + (synced ? '✓ Sent to HCP' : 'Push to HCP') + '</button>' +
+      '<button class="b-hcp" type="button">' + (synced ? '✓ Sent to ' + DEST.name : 'Push to ' + DEST.name) + '</button>' +
       '<button class="b-edit" type="button">Edit</button>' +
       '<button class="b-del" type="button">Delete</button>' +
     '</div>';
@@ -170,7 +177,7 @@ function buildRow(e) {
 
   const hcpBtn = row.querySelector('.b-hcp');
   if (synced) { hcpBtn.disabled = true; }
-  else if (!HCP_ENABLED) { hcpBtn.disabled = true; hcpBtn.title = 'Set HCP_API_KEY on the server to enable'; }
+  else if (!DEST.enabled) { hcpBtn.disabled = true; hcpBtn.title = DEST.hint; }
   else hcpBtn.addEventListener('click', () => pushToHcp(e.id, hcpBtn, row));
 
   row.querySelector('.b-del').addEventListener('click', () => deleteEstimate(e.id, row));
@@ -179,16 +186,16 @@ function buildRow(e) {
 
 function getTechId() { try { return (JSON.parse(localStorage.getItem('hcp.tech') || 'null') || {}).id || null; } catch (_) { return null; } }
 function pushToHcp(id, btn, row) {
-  if (!confirm('Push estimate #' + id + ' to Housecall Pro?')) return;
+  if (!confirm('Push estimate #' + id + ' to ' + DEST.long + '?')) return;
   btn.classList.add('busy'); btn.textContent = 'Pushing…';
-  fetch('/api/estimate/' + id + '/send-to-hcp', {
+  fetch('/api/estimate/' + id + '/send-to-' + DEST.key, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ employee_id: getTechId() }),
   })
     .then(async r => { const d = await r.json(); if (!r.ok) throw new Error(d.error || 'HTTP ' + r.status); return d; })
-    .then(() => { btn.classList.remove('busy'); btn.textContent = '✓ Sent to HCP'; btn.disabled = true;
+    .then(() => { btn.classList.remove('busy'); btn.textContent = '✓ Sent to ' + DEST.name; btn.disabled = true;
       const badge = row.querySelector('.badge'); if (badge) { badge.textContent = 'sent'; badge.className = 'badge sent'; } })
-    .catch(err => { btn.classList.remove('busy'); btn.textContent = 'Push to HCP'; alert('Push failed: ' + err.message); });
+    .catch(err => { btn.classList.remove('busy'); btn.textContent = 'Push to ' + DEST.name; alert('Push failed: ' + err.message); });
 }
 
 function deleteEstimate(id, row) {

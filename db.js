@@ -158,6 +158,11 @@ const MIGRATIONS = {
   // Multi-area: estimates sharing this id belong to one customer job (deck + porch);
   // they push as separate options on the same HCP estimate.
   area_group_id: "INTEGER",
+  // Team app linkage (populated after a successful send, see crm.js).
+  crm_estimate_id: "TEXT",
+  crm_estimate_number: "TEXT",
+  crm_url: "TEXT",
+  crm_synced_at: "TEXT",
 };
 const estimateCols = new Set(db.prepare("PRAGMA table_info(estimates)").all().map(c => c.name));
 for (const [name, ddl] of Object.entries(MIGRATIONS)) {

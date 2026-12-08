@@ -141,25 +141,40 @@ function render(e) {
       originals.map(p => '<div class="photo-tile' + (p.is_design ? ' design' : '') + '" data-url="' + p.url + '"><img src="' + p.url + '">' + (p.is_design ? '<div class="label">Design</div>' : '') + '</div>').join('') + '</div>');
   }
 
+  // Team app send (the dashboard): shown when it is connected. Sending again
+  // updates the estimate there while the office has not sent it on yet.
+  const crmOn = !!(e.crm && e.crm.enabled);
+  let crmBtn = '', crmStatus = '';
+  if (crmOn) {
+    crmBtn = '<button type="button" class="btn primary" id="crmBtn" style="width:auto">' + (e.crm.estimate_number ? 'Send to the app again' : 'Send to the app') + '</button>';
+    if (e.crm.estimate_number) {
+      crmStatus = '<div class="hcp-status notice">In the team app as estimate ' + esc(e.crm.estimate_number) +
+        (e.crm.url ? ' — <a href="' + esc(e.crm.url) + '" target="_blank" rel="noopener">open it there</a>' : '') +
+        '. Edit, then send again to update it.</div>';
+    }
+  }
+
   // HCP send
   let hcpBtn, hcpStatus = '';
   if (e.hcp.estimate_id) {
     hcpBtn = '<button type="button" class="btn primary" id="hcpBtn" style="width:auto">Push again (new option)</button>';
     hcpStatus = '<div class="hcp-status notice">Synced to HCP — estimate ' + esc(e.hcp.estimate_id) + '. Edit, then push again to add an updated option.</div>';
   } else if (e.hcp.enabled) {
-    hcpBtn = '<button type="button" class="btn primary" id="hcpBtn" style="width:auto">Send to Housecall Pro</button>';
+    hcpBtn = '<button type="button" class="btn ' + (crmOn ? 'secondary' : 'primary') + '" id="hcpBtn" style="width:auto">Send to Housecall Pro</button>';
+  } else if (crmOn) {
+    hcpBtn = ''; // estimates go to the team app: no dead Housecall Pro button
   } else {
     hcpBtn = '<button type="button" class="btn secondary" disabled title="Set HCP_API_KEY to enable">Send to Housecall Pro</button>';
     hcpStatus = '<div class="hcp-status hint">Set <code>HCP_API_KEY</code> on the server to enable Housecall Pro sync.</div>';
   }
   const editBtn = '<a href="/estimate/' + id + '/edit" class="btn secondary" style="width:auto">Edit</a>';
   const addAreaBtn = '<button type="button" class="btn secondary" id="addAreaBtn" style="width:auto">+ Add another area</button>';
-  const actions = '<div class="actions">' + editBtn + addAreaBtn + hcpBtn + '<button type="button" class="btn danger" id="deleteBtn">Delete</button></div>' + hcpStatus;
+  const actions = '<div class="actions">' + editBtn + addAreaBtn + crmBtn + hcpBtn + '<button type="button" class="btn danger" id="deleteBtn">Delete</button></div>' + crmStatus + hcpStatus;
   let areaCard = '';
   if (e.area_siblings && e.area_siblings.length) {
     areaCard = card('Other areas in this job', e.area_siblings.map(s =>
       '<div class="row"><span class="label"><a href="/estimate/' + s.id + '">' + esc(s.title) + '</a></span><span class="value">' + (s.pushed ? 'pushed' : esc(s.status)) + '</span></div>'
-    ).join('') + '<div class="hint" style="margin-top:0.5rem">Each area pushes as a separate option on the same Housecall Pro estimate.</div>');
+    ).join('') + '<div class="hint" style="margin-top:0.5rem">' + (crmOn ? 'Each area is sent as its own estimate, in the same project in the team app.' : 'Each area pushes as a separate option on the same Housecall Pro estimate.') + '</div>');
   }
 
   content.innerHTML = actions + customer + areaCard + scopeCard + warrantyCard + project + repairsCard + extras + totals + renderHtml + photosHtml;
@@ -169,6 +184,8 @@ function render(e) {
   document.getElementById('deleteBtn').addEventListener('click', deleteEstimate);
   const hb = document.getElementById('hcpBtn');
   if (hb) hb.addEventListener('click', sendToHcp);
+  const cb = document.getElementById('crmBtn');
+  if (cb) cb.addEventListener('click', sendToCrm);
   const ab = document.getElementById('addAreaBtn');
   if (ab) ab.addEventListener('click', addAnotherArea);
 }
@@ -203,6 +220,21 @@ async function sendToHcp() {
     location.reload();
   } catch (err) {
     alert('Housecall Pro send failed: ' + err.message);
+    btn.disabled = false; btn.textContent = orig;
+  }
+}
+async function sendToCrm() {
+  const btn = document.getElementById('crmBtn');
+  const orig = btn.textContent;
+  btn.disabled = true; btn.textContent = 'Sending…';
+  try {
+    const res = await fetch('/api/estimate/' + id + '/send-to-crm', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Send failed');
+    if (data.photos && data.photos.error) alert('The estimate is in the team app, but its photos were not sent: ' + data.photos.error + '\nSend again to retry the photos.');
+    location.reload();
+  } catch (err) {
+    alert('Sending to the team app failed: ' + err.message);
     btn.disabled = false; btn.textContent = orig;
   }
 }

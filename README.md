@@ -50,10 +50,13 @@ Copy `.env.example` → `.env`:
 | `HCP_API_KEY` | optional | Enables Housecall Pro sync (HCP **MAX** plan) |
 | `HCP_API_BASE` | optional | Defaults to `https://api.housecallpro.com` |
 | `HCP_AUTH_SCHEME` | optional | `Bearer` (default) or `Token` |
+| `CRM_API_URL` | optional | Team app address, e.g. `https://chicagodeckexpert.com/admin/api/estimator` |
+| `CRM_API_KEY` | optional | Shared key: the same value as `ESTIMATOR_API_KEY` in the team app |
+| `PUBLIC_URL` | optional | This app's own address, for the link back from the team app |
 | `PORT` | optional | Defaults to `3000` |
 
-The app runs fine without `OPENAI_API_KEY`/`HCP_API_KEY` — those features just
-show as disabled.
+The app runs fine without `OPENAI_API_KEY`/`HCP_API_KEY`/`CRM_API_*` — those
+features just show as disabled.
 
 ## Run locally
 
@@ -74,6 +77,31 @@ Mirrors the CSC app. App binds to `127.0.0.1:3000`; nginx terminates TLS for
 
 > Resource footprint is light (small Node process + SQLite; AI is offloaded to
 > OpenAI). It coexists comfortably with other small apps on the same box.
+
+## Team app (the dashboard)
+
+With `CRM_API_URL` and `CRM_API_KEY` set, the push buttons send to the team app
+(the Chicago Deck Expert dashboard) instead of Housecall Pro. `crm.js` holds all
+of it:
+
+- **What is sent.** The customer (name, phone, email, address), the estimate
+  with the same line items and descriptions `buildLineItems()` makes for
+  Housecall Pro (the discount line becomes the estimate's discount there), and
+  the original photos. AI renders are not sent.
+- **What the app does with it.** It matches the customer by phone or email (or
+  creates one), files the estimate as a draft under the customer's open
+  project, on the estimate visit when one is booked, and the photos become
+  that visit's "before" pictures. It answers with the estimate number and a
+  link, which the estimate page shows ("open it there").
+- **Sending again** updates the draft in the app. Once the office has sent
+  that estimate to the customer, a new draft is made beside it. Photos that
+  are already there are not added twice.
+- **Multi-area jobs** send one estimate for each area; the app keeps them in
+  the same project.
+- `GET /api/crm/test` (signed in) says whether the address and key work.
+
+The Housecall Pro code is unchanged. Without `HCP_API_KEY` it stays off, and
+with the team app connected its disabled button is not shown.
 
 ## Housecall Pro notes
 

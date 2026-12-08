@@ -12,6 +12,7 @@ import {
 } from "./pricing.js";
 import { SWATCHES, listSwatches, renderFinish, visualizerEnabled } from "./render.js";
 import { sendEstimateToHcp, hcpEnabled, hcpTest, scheduledToday, hcpEmployees, buildLineItems } from "./hcp.js";
+import { sendEstimateToCrm, crmEnabled, crmTest } from "./crm.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, "public");
@@ -81,6 +82,7 @@ app.get("/api/config", requireAuth, (req, res) => {
     structures: STRUCTURE_TYPES,
     visualizer_enabled: visualizerEnabled(),
     hcp_enabled: hcpEnabled(),
+    crm_enabled: crmEnabled(),
   });
 });
 
@@ -116,6 +118,12 @@ app.get("/api/hcp/test", requireAuth, async (req, res) => {
   if (!hcpEnabled()) return res.status(503).json({ error: "Housecall Pro not configured" });
   try { res.json(await hcpTest()); }
   catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ---- Team app: is the address right and the key accepted? ----
+app.get("/api/crm/test", requireAuth, async (req, res) => {
+  if (!crmEnabled()) return res.status(503).json({ ok: false, error: "Team app not configured" });
+  res.json(await crmTest());
 });
 
 app.get("/api/hcp/employees", requireAuth, async (req, res) => {
@@ -156,7 +164,7 @@ app.post("/api/render", requireAuth, renderUpload.single("photo"), async (req, r
 app.get("/api/estimates", requireAuth, (req, res) => {
   const rows = db.prepare(`
     SELECT id, created_at, customer_name, structure_type, wood_type,
-           surface_sqft, pricing_snapshot, status, hcp_estimate_id, area_group_id, scope_title
+           surface_sqft, pricing_snapshot, status, hcp_estimate_id, crm_estimate_number, area_group_id, scope_title
     FROM estimates ORDER BY datetime(created_at) DESC LIMIT 100
   `).all();
   res.json(rows.map(r => {
@@ -168,6 +176,7 @@ app.get("/api/estimates", requireAuth, (req, res) => {
       structure_type: r.structure_type, wood_type: r.wood_type,
       surface_sqft: r.surface_sqft, status: r.status, total, photo_count: photoCount,
       hcp_synced: !!r.hcp_estimate_id,
+      crm_synced: !!r.crm_estimate_number,
       area_group_id: r.area_group_id || null, scope_title: r.scope_title || null,
     };
   }));
@@ -260,6 +269,7 @@ app.get("/api/estimate/:id", requireAuth, (req, res) => {
       };
     })(),
     hcp: { customer_id: row.hcp_customer_id, estimate_id: row.hcp_estimate_id, synced_at: row.hcp_synced_at, enabled: hcpEnabled(), source_estimate_id: row.source_hcp_estimate_id || null },
+    crm: { enabled: crmEnabled(), estimate_number: row.crm_estimate_number || null, url: row.crm_url || null, synced_at: row.crm_synced_at || null },
     photos: photos.map(p => ({
       id: p.id, filename: p.filename, kind: p.kind, swatch_id: p.swatch_id,
       swatch_name: p.swatch_id ? (SWATCHES[p.swatch_id] ? `${SWATCHES[p.swatch_id].brand_name} ${SWATCHES[p.swatch_id].name}` : p.swatch_id) : null,
@@ -636,6 +646,61 @@ app.post("/api/estimate-group/:groupId/send-to-hcp", requireAuth, async (req, re
     }
     res.json({ ok: true, hcp_estimate_id: hcpEstimateId, count: results.length, results });
   } catch (err) { hcpSendError(res, err); }
+});
+
+// ---- Estimates: send to the team app ----
+// Send one estimate with its original photos and record where it landed.
+async function pushOneEstimateToCrm(row) {
+  let breakdown = {};
+  try { breakdown = JSON.parse(row.pricing_snapshot || "{}"); } catch (_) {}
+  // Multi-area job (2+ areas in the group) → include the 10% multi-area discount note.
+  if (row.area_group_id) {
+    const cnt = db.prepare("SELECT COUNT(*) AS c FROM estimates WHERE area_group_id = ?").get(row.area_group_id).c;
+    row.multi_area = cnt > 1;
+  }
+  const photos = db.prepare("SELECT filename FROM estimate_photos WHERE estimate_id = ? AND kind = 'original' ORDER BY id ASC").all(row.id)
+    .map(p => ({ name: p.filename, path: path.join(UPLOADS_DIR, String(row.id), p.filename) }));
+  const r = await sendEstimateToCrm(row, breakdown, photos);
+  db.prepare(`
+    UPDATE estimates SET crm_estimate_id = ?, crm_estimate_number = ?, crm_url = ?, crm_synced_at = datetime('now'),
+      status = 'sent', updated_at = datetime('now') WHERE id = ?
+  `).run(r.estimate.id != null ? String(r.estimate.id) : null, r.estimate.number || null, r.estimate.url || null, row.id);
+  return r;
+}
+
+function crmSendError(res, err) {
+  console.error("[crm] send error:", err.message, err.body || "");
+  res.status(err.status === 503 ? 503 : 502).json({ error: err.message || "Failed to send to the team app", crm_status: err.status || null });
+}
+
+app.post("/api/estimate/:id/send-to-crm", requireAuth, async (req, res) => {
+  try {
+    if (!crmEnabled()) return res.status(503).json({ error: "Team app not configured" });
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isFinite(id)) return res.status(400).json({ error: "Invalid id" });
+    const row = db.prepare("SELECT * FROM estimates WHERE id = ?").get(id);
+    if (!row) return res.status(404).json({ error: "Not found" });
+    const r = await pushOneEstimateToCrm(row);
+    res.json({ ok: true, crm_estimate_number: r.estimate.number, crm_url: r.estimate.url, created: r.created, photos: r.photos });
+  } catch (err) { crmSendError(res, err); }
+});
+
+// Send every area of a multi-area job: one estimate for each area, which the
+// app files in the same project (same customer).
+app.post("/api/estimate-group/:groupId/send-to-crm", requireAuth, async (req, res) => {
+  try {
+    if (!crmEnabled()) return res.status(503).json({ error: "Team app not configured" });
+    const groupId = parseInt(req.params.groupId, 10);
+    if (!Number.isFinite(groupId)) return res.status(400).json({ error: "Invalid id" });
+    const rows = db.prepare("SELECT * FROM estimates WHERE area_group_id = ? ORDER BY id ASC").all(groupId);
+    if (!rows.length) return res.status(404).json({ error: "No areas in this group" });
+    const results = [];
+    for (const row of rows) {
+      const r = await pushOneEstimateToCrm(row);
+      results.push({ id: row.id, crm_estimate_number: r.estimate.number, created: r.created });
+    }
+    res.json({ ok: true, count: results.length, results });
+  } catch (err) { crmSendError(res, err); }
 });
 
 app.listen(PORT, "127.0.0.1", () => console.log(`deck-expert-estimator listening on http://127.0.0.1:${PORT}`));
